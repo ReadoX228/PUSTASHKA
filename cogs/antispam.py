@@ -2,7 +2,7 @@ import logging
 import re
 import time
 from collections import defaultdict, deque
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import discord
 from discord.ext import commands
 from utils.helpers import can_bot_act_on, is_trusted, send_log
@@ -18,6 +18,7 @@ INVITE_REGEX = re.compile(
 class AntiSpamCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        # {(guild_id, user_id): deque([timestamps])}
         self.message_history: dict[tuple[int, int], deque[float]] = defaultdict(deque)
 
     async def _apply_timeout(
@@ -26,6 +27,7 @@ class AntiSpamCog(commands.Cog):
         duration: timedelta,
         reason: str,
         log_title: str,
+        extra_log_info: str = "",
     ) -> None:
         guild = member.guild
         if not can_bot_act_on(guild, member):
@@ -36,11 +38,19 @@ class AntiSpamCog(commands.Cog):
 
         try:
             await member.timeout(duration, reason=f"[Sentinel Anti-Spam] {reason}")
+            description = (
+                f"**Нарушитель:** {member.mention} (`{member.id}`)\n"
+                f"**Наказание:** Тайм-аут\n"
+                f"**Причина:** {reason}"
+            )
+            if extra_log_info:
+                description += f"\n{extra_log_info}"
+
             await send_log(
                 self.bot,
                 guild,
                 log_title,
-                f"**Нарушитель:** {member.mention} (`{member.id}`)\n**Наказание:** Тайм-аут\n**Причина:** {reason}",
+                description,
                 color=discord.Color.gold(),
             )
         except discord.HTTPException as e:
@@ -60,10 +70,11 @@ class AntiSpamCog(commands.Cog):
         if not settings["antispam_enabled"]:
             return
 
+        # Игнорируем владельца и Whitelist
         if await is_trusted(self.bot, guild, member):
             return
 
-        # 1. БЛОКИРОВКА ССЫЛОК-ПРИГЛАШЕНИЙ
+        # 1. БЛОКИРОВКА ССЫЛОК-ПРИГЛАШЕНИЙ НА СТОРОННИЕ СЕРВЕРЫ
         if INVITE_REGEX.search(message.content):
             try:
                 await message.delete()
@@ -79,7 +90,7 @@ class AntiSpamCog(commands.Cog):
             )
             return
 
-        # 2. АНТИ-ПИНГ (> 5 упоминаний в одном сообщении)
+        # 2. АНТИ-ПИНГ (> 5 упоминаний пользователей или ролей в одном сообщении)
         total_mentions = len(message.mentions) + len(message.role_mentions)
         if total_mentions > 5:
             try:
@@ -95,7 +106,7 @@ class AntiSpamCog(commands.Cog):
             )
             return
 
-        # 3. АНТИ-ФЛУД (> 5 сообщений за 4 секунды -> мут на 10 минут)
+        # 3. АНТИ-ФЛУД (> 5 сообщений за 4 секунды -> мут на 10 минут + очистка флуда)
         now = time.monotonic()
         key = (guild.id, member.id)
         timestamps = self.message_history[key]
@@ -106,11 +117,27 @@ class AntiSpamCog(commands.Cog):
 
         if len(timestamps) > 5:
             timestamps.clear()
+
+            deleted_count = 0
+            if isinstance(message.channel, discord.TextChannel):
+                try:
+                    cutoff = datetime.now(timezone.utc) - timedelta(seconds=10)
+                    deleted = await message.channel.purge(
+                        limit=15,
+                        check=lambda m: m.author.id == member.id,
+                        after=cutoff,
+                        reason="[Sentinel Anti-Spam] Очистка флуда",
+                    )
+                    deleted_count = len(deleted)
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+
             await self._apply_timeout(
                 member,
                 timedelta(minutes=10),
                 "Флуд сообщениями (>5 сообщений за 4 секунды)",
                 "💬 Anti-Spam: Флуд (Мут 10 минут)",
+                extra_log_info=f"**Канал:** {message.channel.mention}\n**Удалено сообщений:** `{deleted_count}`",
             )
 
 
