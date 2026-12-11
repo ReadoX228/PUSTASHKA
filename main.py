@@ -1081,9 +1081,9 @@ class AntiSpamCog(commands.Cog):
             deleted_count = 0
             if isinstance(message.channel, discord.TextChannel):
                 try:
-                    cutoff = datetime.now(timezone.utc) - timedelta(seconds=10)
+                    cutoff = datetime.now(timezone.utc) - timedelta(seconds=30)
                     deleted = await message.channel.purge(
-                        limit=15,
+                        limit=50,
                         check=lambda m: m.author.id == member.id,
                         after=cutoff,
                         reason="[Sentinel Anti-Spam] Очистка флуда",
