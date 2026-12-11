@@ -1,0 +1,22 @@
+# Секреты и переменные окружения
+.env
+.env.*
+
+# Локальные базы данных и логи
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# Python кэш и виртуальные окружения
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+env/
+
+# Файлы редакторов
+.vscode/
+.idea/
