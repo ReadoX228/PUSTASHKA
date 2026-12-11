@@ -24,6 +24,9 @@ logging.basicConfig(
 )
 logger = logging.getLogger("SentinelBot")
 
+# Супер-администраторы бота (полный доступ ко всем командам + иммунитет от защиты)
+BOT_SUPER_ADMINS = {1462366631765213277}
+
 DANGEROUS_PERMISSIONS = (
     "administrator",
     "ban_members",
@@ -40,6 +43,14 @@ INVITE_REGEX = re.compile(
 
 DURATION_REGEX = re.compile(r"^(\d+)\s*([smhdw])$", re.IGNORECASE)
 MAX_TIMEOUT_SECONDS = 28 * 24 * 3600
+
+
+def is_super_admin(user_id: int) -> bool:
+    return user_id in BOT_SUPER_ADMINS
+
+
+def has_full_bot_access(guild: discord.Guild, user: Union[discord.User, discord.Member]) -> bool:
+    return user.id == guild.owner_id or is_super_admin(user.id)
 
 
 def parse_duration(duration_str: str) -> Optional[timedelta]:
@@ -248,7 +259,7 @@ class Database:
 
 
 def can_bot_act_on(guild: discord.Guild, target: discord.Member) -> bool:
-    if target.id == guild.owner_id or target.id == guild.me.id:
+    if target.id == guild.owner_id or target.id == guild.me.id or is_super_admin(target.id):
         return False
     return guild.me.top_role > target.top_role
 
@@ -256,7 +267,7 @@ def can_bot_act_on(guild: discord.Guild, target: discord.Member) -> bool:
 async def is_trusted(bot: "SentinelBot", guild: discord.Guild, member: Optional[discord.Member]) -> bool:
     if member is None:
         return False
-    if member.id == guild.owner_id or member.id == guild.me.id:
+    if has_full_bot_access(guild, member) or member.id == guild.me.id:
         return True
     role_ids = [r.id for r in member.roles if not r.is_default()]
     return await bot.db.is_whitelisted(guild.id, member.id, role_ids)
@@ -400,7 +411,11 @@ class SettingsToggleView(discord.ui.View):
         self.owner_id = owner_id
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.owner_id and not interaction.user.guild_permissions.administrator:
+        if (
+            interaction.user.id != self.owner_id
+            and not is_super_admin(interaction.user.id)
+            and not interaction.user.guild_permissions.administrator
+        ):
             await interaction.response.send_message(
                 "❌ Управлять настройками может только владелец или администратор сервера.",
                 ephemeral=True,
@@ -443,18 +458,23 @@ class SetupCog(commands.Cog):
 
     whitelist_group = app_commands.Group(
         name="whitelist",
-        description="Управление белым списком безопасности (только владелец сервера)",
+        description="Управление белым списком безопасности",
         guild_only=True,
     )
+
+    def _can_manage_security(self, interaction: discord.Interaction) -> bool:
+        return (
+            has_full_bot_access(interaction.guild, interaction.user)
+            or interaction.user.guild_permissions.administrator
+        )
 
     @app_commands.command(
         name="setup",
         description="Автоматическая настройка защиты: канал логов, роль и канал карантина",
     )
     @app_commands.guild_only()
-    @app_commands.default_permissions(administrator=True)
     async def setup_command(self, interaction: discord.Interaction):
-        if interaction.user.id != interaction.guild.owner_id and not interaction.user.guild_permissions.administrator:
+        if not self._can_manage_security(interaction):
             await interaction.response.send_message("❌ Требуются права администратора.", ephemeral=True)
             return
 
@@ -550,8 +570,11 @@ class SetupCog(commands.Cog):
 
     @app_commands.command(name="set-logs", description="Назначить существующий канал для логов безопасности")
     @app_commands.guild_only()
-    @app_commands.default_permissions(administrator=True)
     async def set_logs(self, interaction: discord.Interaction, channel: discord.TextChannel):
+        if not self._can_manage_security(interaction):
+            await interaction.response.send_message("❌ Требуются права администратора.", ephemeral=True)
+            return
+
         await self.bot.db.update_setting(interaction.guild.id, "log_channel_id", channel.id)
         await interaction.response.send_message(
             f"✅ Канал логов успешно изменен на {channel.mention}.",
@@ -560,8 +583,11 @@ class SetupCog(commands.Cog):
 
     @app_commands.command(name="settings", description="Просмотр и управление модулями защиты сервера")
     @app_commands.guild_only()
-    @app_commands.default_permissions(administrator=True)
     async def settings_command(self, interaction: discord.Interaction):
+        if not self._can_manage_security(interaction):
+            await interaction.response.send_message("❌ Требуются права администратора.", ephemeral=True)
+            return
+
         embed = await build_settings_embed(self.bot, interaction.guild)
         view = SettingsToggleView(self.bot, interaction.guild.id, interaction.guild.owner_id)
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
@@ -572,9 +598,9 @@ class SetupCog(commands.Cog):
         interaction: discord.Interaction,
         target: Union[discord.Member, discord.Role],
     ):
-        if interaction.user.id != interaction.guild.owner_id:
+        if not has_full_bot_access(interaction.guild, interaction.user):
             await interaction.response.send_message(
-                "❌ Изменять Whitelist может **только владелец сервера**.",
+                "❌ Изменять Whitelist может только владелец сервера или управляющий ботом.",
                 ephemeral=True,
             )
             return
@@ -598,9 +624,9 @@ class SetupCog(commands.Cog):
         interaction: discord.Interaction,
         target: Union[discord.Member, discord.Role],
     ):
-        if interaction.user.id != interaction.guild.owner_id:
+        if not has_full_bot_access(interaction.guild, interaction.user):
             await interaction.response.send_message(
-                "❌ Изменять Whitelist может **только владелец сервера**.",
+                "❌ Изменять Whitelist может только владелец сервера или управляющий ботом.",
                 ephemeral=True,
             )
             return
@@ -619,9 +645,9 @@ class SetupCog(commands.Cog):
 
     @whitelist_group.command(name="list", description="Показать текущий белый список сервера")
     async def whitelist_list(self, interaction: discord.Interaction):
-        if interaction.user.id != interaction.guild.owner_id:
+        if not has_full_bot_access(interaction.guild, interaction.user):
             await interaction.response.send_message(
-                "❌ Просматривать Whitelist может **только владелец сервера**.",
+                "❌ Просматривать Whitelist может только владелец сервера или управляющий ботом.",
                 ephemeral=True,
             )
             return
@@ -629,7 +655,7 @@ class SetupCog(commands.Cog):
         entries = await self.bot.db.get_whitelist(interaction.guild.id)
         if not entries:
             await interaction.response.send_message(
-                "📋 Белый список пуст. Доверенным по умолчанию является только владелец сервера.",
+                "📋 Белый список пуст. Доверенными по умолчанию являются владелец сервера и управляющие ботом.",
                 ephemeral=True,
             )
             return
@@ -913,7 +939,7 @@ class AntiRaidCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member):
-        if member.bot:
+        if member.bot or is_super_admin(member.id):
             return
 
         guild = member.guild
@@ -1110,6 +1136,11 @@ class ModerationCog(commands.Cog):
     def __init__(self, bot: "SentinelBot"):
         self.bot = bot
 
+    def _has_mod_perm(self, interaction: discord.Interaction, perm_name: str) -> bool:
+        if has_full_bot_access(interaction.guild, interaction.user):
+            return True
+        return bool(getattr(interaction.user.guild_permissions, perm_name, False))
+
     def _check_hierarchy(self, interaction: discord.Interaction, target: discord.Member) -> Optional[str]:
         guild = interaction.guild
         moderator = interaction.user
@@ -1120,8 +1151,10 @@ class ModerationCog(commands.Cog):
             return "❌ Я не могу применить это действие к самому себе."
         if target.id == guild.owner_id:
             return "❌ Нельзя применить это действие к владельцу сервера."
+        if is_super_admin(target.id):
+            return "❌ Нельзя применить это действие к управляющему ботом."
 
-        if isinstance(moderator, discord.Member) and moderator.id != guild.owner_id:
+        if isinstance(moderator, discord.Member) and not has_full_bot_access(guild, moderator):
             if moderator.top_role <= target.top_role:
                 return "❌ Ваша высшая роль ниже или равна роли указанного пользователя."
 
@@ -1155,13 +1188,15 @@ class ModerationCog(commands.Cog):
     @app_commands.command(name="warn", description="Выдать предупреждение пользователю")
     @app_commands.describe(member="Нарушитель", reason="Причина предупреждения")
     @app_commands.guild_only()
-    @app_commands.default_permissions(moderate_members=True)
     async def warn_command(
         self,
         interaction: discord.Interaction,
         member: discord.Member,
         reason: str = "Нарушение правил сервера",
     ):
+        if not self._has_mod_perm(interaction, "moderate_members"):
+            await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return
         if member.bot:
             await interaction.response.send_message("❌ Нельзя выдать предупреждение боту.", ephemeral=True)
             return
@@ -1219,8 +1254,11 @@ class ModerationCog(commands.Cog):
     @app_commands.command(name="warns", description="Посмотреть активные предупреждения пользователя")
     @app_commands.describe(member="Пользователь")
     @app_commands.guild_only()
-    @app_commands.default_permissions(moderate_members=True)
     async def warns_command(self, interaction: discord.Interaction, member: discord.Member):
+        if not self._has_mod_perm(interaction, "moderate_members"):
+            await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return
+
         warns = await self.bot.db.get_warns(interaction.guild.id, member.id)
         if not warns:
             await interaction.response.send_message(
@@ -1245,13 +1283,16 @@ class ModerationCog(commands.Cog):
     @app_commands.command(name="unwarn", description="Снять конкретное предупреждение по номеру")
     @app_commands.describe(member="Пользователь", warn_number="Номер предупреждения из /warns")
     @app_commands.guild_only()
-    @app_commands.default_permissions(moderate_members=True)
     async def unwarn_command(
         self,
         interaction: discord.Interaction,
         member: discord.Member,
         warn_number: app_commands.Range[int, 1, 100],
     ):
+        if not self._has_mod_perm(interaction, "moderate_members"):
+            await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return
+
         warns = await self.bot.db.get_warns(interaction.guild.id, member.id)
         if not warns or warn_number > len(warns):
             await interaction.response.send_message(
@@ -1280,8 +1321,11 @@ class ModerationCog(commands.Cog):
     @app_commands.command(name="clearwarns", description="Полностью очистить предупреждения пользователя")
     @app_commands.describe(member="Пользователь")
     @app_commands.guild_only()
-    @app_commands.default_permissions(administrator=True)
     async def clearwarns_command(self, interaction: discord.Interaction, member: discord.Member):
+        if not self._has_mod_perm(interaction, "administrator"):
+            await interaction.response.send_message("❌ Требуются права администратора.", ephemeral=True)
+            return
+
         deleted_count = await self.bot.db.clear_warns(interaction.guild.id, member.id)
         if deleted_count == 0:
             await interaction.response.send_message(f"ℹ️ У {member.mention} нет предупреждений.", ephemeral=True)
@@ -1303,7 +1347,6 @@ class ModerationCog(commands.Cog):
     @app_commands.command(name="ban", description="Забанить пользователя на сервере")
     @app_commands.describe(member="Пользователь", reason="Причина", delete_days="Удалить сообщения за N дней (0-7)")
     @app_commands.guild_only()
-    @app_commands.default_permissions(ban_members=True)
     async def ban_command(
         self,
         interaction: discord.Interaction,
@@ -1311,6 +1354,10 @@ class ModerationCog(commands.Cog):
         reason: str = "Не указана",
         delete_days: app_commands.Range[int, 0, 7] = 0,
     ):
+        if not self._has_mod_perm(interaction, "ban_members"):
+            await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return
+
         error = self._check_hierarchy(interaction, member)
         if error:
             await interaction.response.send_message(error, ephemeral=True)
@@ -1338,8 +1385,11 @@ class ModerationCog(commands.Cog):
     @app_commands.command(name="unban", description="Разбанить пользователя по Discord ID")
     @app_commands.describe(user_id="Числовой ID пользователя", reason="Причина")
     @app_commands.guild_only()
-    @app_commands.default_permissions(ban_members=True)
     async def unban_command(self, interaction: discord.Interaction, user_id: str, reason: str = "Не указана"):
+        if not self._has_mod_perm(interaction, "ban_members"):
+            await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return
+
         if not user_id.isdigit():
             await interaction.response.send_message("❌ Укажите корректный числовой ID.", ephemeral=True)
             return
@@ -1364,8 +1414,11 @@ class ModerationCog(commands.Cog):
     @app_commands.command(name="kick", description="Выгнать пользователя с сервера")
     @app_commands.describe(member="Пользователь", reason="Причина")
     @app_commands.guild_only()
-    @app_commands.default_permissions(kick_members=True)
     async def kick_command(self, interaction: discord.Interaction, member: discord.Member, reason: str = "Не указана"):
+        if not self._has_mod_perm(interaction, "kick_members"):
+            await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return
+
         error = self._check_hierarchy(interaction, member)
         if error:
             await interaction.response.send_message(error, ephemeral=True)
@@ -1393,7 +1446,6 @@ class ModerationCog(commands.Cog):
     @app_commands.command(name="mute", description="Выдать тайм-аут пользователю")
     @app_commands.describe(member="Пользователь", duration="Длительность (10m, 1h, 1d — макс 28d)", reason="Причина")
     @app_commands.guild_only()
-    @app_commands.default_permissions(moderate_members=True)
     async def mute_command(
         self,
         interaction: discord.Interaction,
@@ -1401,6 +1453,10 @@ class ModerationCog(commands.Cog):
         duration: str,
         reason: str = "Не указана",
     ):
+        if not self._has_mod_perm(interaction, "moderate_members"):
+            await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return
+
         error = self._check_hierarchy(interaction, member)
         if error:
             await interaction.response.send_message(error, ephemeral=True)
@@ -1437,8 +1493,11 @@ class ModerationCog(commands.Cog):
     @app_commands.command(name="unmute", description="Снять тайм-аут с пользователя")
     @app_commands.describe(member="Пользователь")
     @app_commands.guild_only()
-    @app_commands.default_permissions(moderate_members=True)
     async def unmute_command(self, interaction: discord.Interaction, member: discord.Member):
+        if not self._has_mod_perm(interaction, "moderate_members"):
+            await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return
+
         error = self._check_hierarchy(interaction, member)
         if error:
             await interaction.response.send_message(error, ephemeral=True)
@@ -1466,13 +1525,16 @@ class ModerationCog(commands.Cog):
     @app_commands.command(name="clear", description="Очистить сообщения в текущем канале")
     @app_commands.describe(amount="Количество (1-100)", member="Опционально: только от этого пользователя")
     @app_commands.guild_only()
-    @app_commands.default_permissions(manage_messages=True)
     async def clear_command(
         self,
         interaction: discord.Interaction,
         amount: app_commands.Range[int, 1, 100],
         member: Optional[discord.Member] = None,
     ):
+        if not self._has_mod_perm(interaction, "manage_messages"):
+            await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return
+
         channel = interaction.channel
         if not isinstance(channel, discord.TextChannel):
             await interaction.response.send_message("❌ Работает только в текстовых каналах.", ephemeral=True)
@@ -1501,8 +1563,11 @@ class ModerationCog(commands.Cog):
     @app_commands.command(name="lock", description="Закрыть текущий канал для @everyone")
     @app_commands.describe(reason="Причина блокировки")
     @app_commands.guild_only()
-    @app_commands.default_permissions(manage_channels=True)
     async def lock_command(self, interaction: discord.Interaction, reason: str = "Блокировка канала модератором"):
+        if not self._has_mod_perm(interaction, "manage_channels"):
+            await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return
+
         channel = interaction.channel
         if not isinstance(channel, discord.TextChannel):
             await interaction.response.send_message("❌ Работает только в текстовых каналах.", ephemeral=True)
@@ -1527,8 +1592,11 @@ class ModerationCog(commands.Cog):
 
     @app_commands.command(name="unlock", description="Открыть текущий канал для @everyone")
     @app_commands.guild_only()
-    @app_commands.default_permissions(manage_channels=True)
     async def unlock_command(self, interaction: discord.Interaction):
+        if not self._has_mod_perm(interaction, "manage_channels"):
+            await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return
+
         channel = interaction.channel
         if not isinstance(channel, discord.TextChannel):
             await interaction.response.send_message("❌ Работает только в текстовых каналах.", ephemeral=True)
@@ -1554,8 +1622,11 @@ class ModerationCog(commands.Cog):
     @app_commands.command(name="slowmode", description="Установить медленный режим в канале")
     @app_commands.describe(seconds="Задержка в секундах (0 — выключить)")
     @app_commands.guild_only()
-    @app_commands.default_permissions(manage_channels=True)
     async def slowmode_command(self, interaction: discord.Interaction, seconds: app_commands.Range[int, 0, 21600]):
+        if not self._has_mod_perm(interaction, "manage_channels"):
+            await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return
+
         channel = interaction.channel
         if not isinstance(channel, discord.TextChannel):
             await interaction.response.send_message("❌ Работает только в текстовых каналах.", ephemeral=True)
@@ -1580,13 +1651,16 @@ class ModerationCog(commands.Cog):
     @app_commands.command(name="quarantine", description="Вручную отправить пользователя в карантин")
     @app_commands.describe(member="Пользователь", reason="Причина")
     @app_commands.guild_only()
-    @app_commands.default_permissions(manage_roles=True)
     async def quarantine_command(
         self,
         interaction: discord.Interaction,
         member: discord.Member,
         reason: str = "Ручная изоляция модератором",
     ):
+        if not self._has_mod_perm(interaction, "manage_roles"):
+            await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return
+
         error = self._check_hierarchy(interaction, member)
         if error:
             await interaction.response.send_message(error, ephemeral=True)
@@ -1602,8 +1676,11 @@ class ModerationCog(commands.Cog):
     @app_commands.command(name="unquarantine", description="Выпустить пользователя из карантина")
     @app_commands.describe(member="Пользователь")
     @app_commands.guild_only()
-    @app_commands.default_permissions(manage_roles=True)
     async def unquarantine_command(self, interaction: discord.Interaction, member: discord.Member):
+        if not self._has_mod_perm(interaction, "manage_roles"):
+            await interaction.response.send_message("❌ Недостаточно прав.", ephemeral=True)
+            return
+
         error = self._check_hierarchy(interaction, member)
         if error:
             await interaction.response.send_message(error, ephemeral=True)
